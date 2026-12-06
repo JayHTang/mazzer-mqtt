@@ -70,3 +70,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Trigger Portainer Webhook
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        env:
+          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+        run: |
+          if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
+            echo "PORTAINER_WEBHOOK_URL secret is not set. Skipping Portainer webhook trigger."
+            exit 0
+          fi
+          curl --fail --show-error --silent --retry 3 -X POST "$PORTAINER_WEBHOOK_URL"

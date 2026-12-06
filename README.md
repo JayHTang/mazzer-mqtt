@@ -38,6 +38,8 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete binary wire protocol specificati
    ```
    *(If your repository is private or the GHCR package defaults to private, either change the package visibility to **Public** under GitHub → Packages, or add a GHCR registry entry in Portainer using a GitHub PAT with `read:packages`.)*
 
+   *(Optional: set a `PORTAINER_WEBHOOK_URL` repository secret under GitHub → **Settings** → **Secrets and variables** → **Actions** to automatically trigger a Portainer redeploy after `master` pushes `:latest`. If unset, the webhook step is skipped cleanly.)*
+
 3. **Deploy as a Portainer Stack:**
    In Portainer → **Stacks** → **Add stack**, paste [docker-compose.yml](docker-compose.yml) (or point Portainer GitOps at your repo) and set your environment variables (`MAZZER_IMAGE`, `MAZZER_HOST`, `MQTT_HOST`, `MQTT_USERNAME`, `MQTT_PASSWORD`).
 
