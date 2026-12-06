@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mazzer-mqtt"
+version = "0.1.0"
+description = "Local LAN MQTT bridge with Home Assistant auto-discovery for Mazzer smart coffee grinders (Mini g, etc.)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "paho-mqtt>=2.0.0",
+]
+
+[project.scripts]
+mazzer-mqtt = "mazzer_mqtt.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["mazzer_mqtt*"]

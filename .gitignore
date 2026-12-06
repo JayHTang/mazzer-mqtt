@@ -1,0 +1,21 @@
+# Reverse-engineered APK & decompiled binaries (keep local)
+apk/
+decompiled/
+*.apk
+*.dll
+
+# Secrets & runtime state
+.env
+mazzer_state.json
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/

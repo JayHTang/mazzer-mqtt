@@ -1,0 +1,14 @@
+.git/
+.github/
+apk/
+decompiled/
+tests/
+.env
+mazzer_state.json
+data/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+PROTOCOL.md
+docker-compose.yml

@@ -1,0 +1,36 @@
+services:
+  mazzer-mqtt:
+    # Replace OWNER/REPO with your GitHub username/repo (lowercase), or set MAZZER_IMAGE in Portainer
+    image: ${MAZZER_IMAGE:-ghcr.io/OWNER/REPO:latest}
+    # To build locally instead of pulling from GHCR, uncomment `build: .`
+    # build: .
+    container_name: mazzer-mqtt
+    restart: unless-stopped
+    volumes:
+      - mazzer_data:/data
+    environment:
+      MAZZER_HOST: ${MAZZER_HOST:?Set MAZZER_HOST to your grinder LAN IP}
+      MAZZER_PORT: ${MAZZER_PORT:-7758}
+      MAZZER_POLL_INTERVAL: ${MAZZER_POLL_INTERVAL:-30}
+      MAZZER_OFFLINE_POLL_INTERVAL: ${MAZZER_OFFLINE_POLL_INTERVAL:-30}
+      MAZZER_OFFLINE_THRESHOLD: ${MAZZER_OFFLINE_THRESHOLD:-2}
+      MAZZER_CONNECT_TIMEOUT: ${MAZZER_CONNECT_TIMEOUT:-5.0}
+      MAZZER_READ_TIMEOUT: ${MAZZER_READ_TIMEOUT:-10.0}
+      MAZZER_READ_ONLY: ${MAZZER_READ_ONLY:-false}
+      MAZZER_STATE_FILE: /data/mazzer_state.json
+      MAZZER_FIRMWARE_DIR: /data/firmware
+      MAZZER_POLL_LOGS: ${MAZZER_POLL_LOGS:-true}
+      MAZZER_DEVICE_ID: ${MAZZER_DEVICE_ID:-}
+      MAZZER_DEVICE_NAME: ${MAZZER_DEVICE_NAME:-}
+      MQTT_HOST: ${MQTT_HOST:?Set MQTT_HOST to your MQTT broker IP or hostname}
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_TLS: ${MQTT_TLS:-false}
+      MQTT_BASE_TOPIC: ${MQTT_BASE_TOPIC:-mazzer}
+      MQTT_DISCOVERY_PREFIX: ${MQTT_DISCOVERY_PREFIX:-homeassistant}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: ${TZ:-UTC}
+
+volumes:
+  mazzer_data:
