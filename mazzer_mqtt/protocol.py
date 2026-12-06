@@ -18,7 +18,6 @@ MIN_PAUSE_PCT: Final[int] = 30
 MAX_PAUSE_PCT: Final[int] = 90
 
 # Uppercase model name -> (standard_burr_hours, pvd_burr_hours)
-# Extracted from Mazzer.Models.Devices.SmartDevice.modelGrinderMap
 MODEL_BURR_HOURS: Final[dict[str, tuple[int, int]]] = {
     "ROBUR": (45, 0),
     "KOLD": (45, 0),
@@ -254,7 +253,7 @@ def data_separator(command_version: int) -> bytes:
 
 
 def calculate_checksum(packet_without_checksum: bytes) -> int:
-    """Additive 8-bit checksum initialized to 1 (ByteArrayUtilities.CalculateCRC8)."""
+    """Additive 8-bit checksum initialized to 1."""
     return (1 + sum(packet_without_checksum)) & 0xFF
 
 

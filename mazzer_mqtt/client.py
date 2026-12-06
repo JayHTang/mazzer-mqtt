@@ -555,7 +555,7 @@ class MazzerClient:
                         continue
 
                     if idx == 0:
-                        # Matches DeviceRev2.UploadFirmwareAsync chunk-0 NACK/NAN behavior
+                        # ELEMASTER firmware upload advances past chunk-0 NACK
                         idx += 1
                         if progress_cb is not None:
                             progress_cb(idx / total, idx, total)

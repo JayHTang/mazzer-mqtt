@@ -1,22 +1,12 @@
-# Mazzer Smart Grinder Local LAN Protocol (`com.mazzer.com`)
-
-> Reverse-engineered from the official Android APK (`com.mazzer.com`) decompiled into [`decompiled/Mazzer_Maui`](decompiled/Mazzer_Maui).
+# Mazzer Smart Grinder Local LAN Protocol
 
 ---
 
-## 1. APK Inspection & Architecture Findings
+## 1. Network Transport, Discovery & Session Flow
 
-- **App Framework:** **.NET MAUI** (`arm64-v8a`), not native Java/Kotlin, Flutter, or React Native.
-- **DEX Contents (`apk/base.apk`):** `classes.dex` and `classes2.dex` only contain AndroidX/MAUI runtime glue and auto-generated Java Callable Wrappers (`MainActivity`, `MainApplication`, `WifiConnector`, `NumericKeyListener`, `R`).
-- **Core Logic Location:** All application and protocol logic lives in `Mazzer_Maui.dll` (1,354,752 bytes), bundled inside the `XABA` v2 (`XALZ` LZ4-compressed) store in `lib/arm64-v8a/libassemblies.arm64-v8a.blob.so` from `apk/split_config.arm64_v8a.apk`. Because the core logic is .NET IL rather than Dalvik bytecode, the assemblies were extracted and decompiled with `ilspycmd` into [`decompiled/Mazzer_Maui`](decompiled/Mazzer_Maui) instead of `jadx`.
-
----
-
-## 2. Network Transport, Discovery & Session Flow
-
-### 2.1 Transport (`SocketClient`, `NetworkConfiguration`)
-- **Protocol:** Raw **TCP** on port **`7758`** (`NetworkConfiguration.IpPort = 7758`). No HTTP, WebSocket, or TLS is used locally.
-- **Connection Lifecycle:** The official app opens a **new short-lived TCP connection per command** (`SocketClient.SendExecute`):
+### 1.1 Transport
+- **Protocol:** Raw **TCP** on port **`7758`**. No HTTP, WebSocket, or TLS is used locally.
+- **Connection Lifecycle:** Clients open a **new short-lived TCP connection per command**:
   - Connect timeout: **5 seconds**
   - Socket `SendTimeout` / `ReceiveTimeout`: **5 seconds**
   - Total response read timeout: **10 seconds**
@@ -25,38 +15,38 @@
   - Wi-Fi SSID pattern: `^MAZZER-\d{8}$|^MAZZER-123$`
   - Fixed grinder IP: **`10.10.10.1`** on TCP port **`7758`**.
 
-### 2.2 LAN Discovery (`DiscoverManager`)
+### 1.2 LAN Discovery
 - **No mDNS / DNS-SD / SSDP** is used.
-- Instead, the grinder periodically sends **UDP packets to port `55555`** (`NetworkConfiguration.DiscoveryIpPort = 55555`).
-- The app binds a passive UDP listener on `0.0.0.0:55555` (`SO_REUSEADDR`) and reads `RemoteEndPoint.Address` (ignoring the UDP payload bytes), then connects to that IP on TCP port `7758` to identify the grinder.
+- Instead, the grinder periodically sends **UDP packets to port `55555`**.
+- Clients bind a passive UDP listener on `0.0.0.0:55555` (`SO_REUSEADDR`) and read the sender's IP address (ignoring the UDP payload bytes), then connect to that IP on TCP port `7758` to identify the grinder.
 
-### 2.3 Authentication, Session Handshake & PIN Clarification
+### 1.3 Authentication, Session Handshake & PIN Clarification
 - **No network authentication:** TCP port `7758` has **no TLS, no login/token handshake, and no PIN challenge**. Any LAN client able to reach `<grinder-ip>:7758` can send commands.
 - **Session Version Negotiation:**
   1. Send `GetCommandsRevision` (opcode `0x00`, `cmd_version = 0`, empty payload).
   2. Grinder responds with 1 byte: `CommandsVersion` (e.g., `2` or `3`; defaults to `0` if response payload is empty).
   3. All subsequent commands use `CommandsVersion` to select:
-     - **Response parser revision** (`DeviceRev2` for version `<= 2`, `DeviceRev3` for version `3`).
-     - **ASCII field separator** (`NetworkConfiguration.DataSeparator`):
+     - **Response parser revision** (Rev2 for version `<= 2`, Rev3 for version `3`).
+     - **ASCII field separator**:
        - `CommandsVersion` `0`, `1`, `2` → `'|'` (`0x7C`)
        - `CommandsVersion` `3` → `'\0'` (`0x00`)
-- **About the 4-digit PIN (`ServiceInfo.PinCode`):**
+- **About the 4-digit PIN:**
   - The 4-digit PIN stored on the grinder is **only the on-device service menu password** (configured/read via opcodes `0x0A` `GetServiceInfo` and `0x09` `SetServiceInfo`). It is **not** required to authenticate TCP commands.
 
 ---
 
-## 3. Binary Packet Framing & Checksum
+## 2. Binary Packet Framing & Checksum
 
 All multi-byte integers are **big-endian** unless otherwise noted.
 
-### 3.1 Additive 8-bit Checksum (`ByteArrayUtilities.CalculateCRC8`)
-Despite the method name `CalculateCRC8`, it is an **additive 8-bit sum initialized to `1`** over every byte of the packet excluding the trailing checksum byte:
+### 2.1 Additive 8-bit Checksum
+An **additive 8-bit sum initialized to `1`** over every byte of the packet excluding the trailing checksum byte:
 
 ```text
 checksum = (1 + sum(packet[:-1])) & 0xFF
 ```
 
-### 3.2 Request Frame (`7 + L` bytes)
+### 2.2 Request Frame (`7 + L` bytes)
 
 | Offset | Size | Field | Description |
 | :--- | :--- | :--- | :--- |
@@ -70,7 +60,7 @@ checksum = (1 + sum(packet[:-1])) & 0xFF
 
 > **Multi-page commands (`UpdateFirmware`, opcode `0x02`):** Payload is split into 256-byte segments. Each segment packet prepends a 2-byte `int16_be` `segment_index` to `Data` (so `L <= 258`), followed by a final packet with `L = 0` to signal completion.
 
-### 3.3 Response Frame (`6 + L` bytes)
+### 2.3 Response Frame (`6 + L` bytes)
 
 | Offset | Size | Field | Description |
 | :--- | :--- | :--- | :--- |
@@ -81,7 +71,7 @@ checksum = (1 + sum(packet[:-1])) & 0xFF
 | `5..5+L-1` | `L` | `Data` | Response payload bytes (or optional ASCII error string when `Acknowledge == 0x81`) |
 | `5+L` | 1 | `Checksum` | `(1 + sum(frame[0 : 5+L])) & 0xFF` |
 
-### 3.4 Concrete Hex Examples
+### 2.4 Concrete Hex Examples
 
 **`GetCommandsRevision` request (`seq=1`, `ver=0`, `cmd=0`, empty payload):**
 ```text
@@ -107,7 +97,7 @@ AA 00 00 03 03 0C BD
 
 ---
 
-## 4. Command Opcode Table
+## 3. Command Opcode Table
 
 | Code | Hex | Name | Min Ver | Request Payload | Response Payload |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -135,9 +125,9 @@ AA 00 00 03 03 0C BD
 
 ---
 
-## 5. Detailed Payload Schemas
+## 4. Detailed Payload Schemas
 
-### 5.1 `GetModel` (`0x01`) — Device Identity & Live Telemetry
+### 4.1 `GetModel` (`0x01`) — Device Identity & Live Telemetry
 
 The response payload consists of **6 delimited ASCII fields** followed by a **binary telemetry block** (typically **26 bytes**).  
 Because `CommandsVersion == 3` uses `0x00` (`'\0'`) as the separator **and** the binary block can contain `0x00` bytes, always split raw bytes with **`maxsplit=6`** (`data.split(sep, 6)`):
@@ -160,21 +150,21 @@ Because `CommandsVersion == 3` uses `0x00` (`'\0'`) as the separator **and** the
 | `0` | 1 | `uint8` | `GrinderType` | `0 = Standard`, `1 = Pvd` |
 | `1..4` | 4 | `uint32_be` | `GrinderRemainingTime` | Ticks of **50 ms**. Remaining hours = `ticks * 0.05 / 3600.0` |
 | `5..8` | 4 | `uint32_be` | `DoseCount` | Total shots/doses = `raw / 100.0` |
-| `9..12` | 4 | `uint32_be` | `PartialDoseCount` | Partial/resettable shots = `raw / 100.0` (see quirk §6.4) |
-| `13..16` | 4 | `int32_be` | `RemainingDoseCount` | Remaining dose countdown (`raw / 100.0`; app displays `ceil(raw / 100.0)`) |
+| `9..12` | 4 | `uint32_be` | `PartialDoseCount` | Partial/resettable shots = `raw / 100.0` |
+| `13..16` | 4 | `int32_be` | `RemainingDoseCount` | Remaining dose countdown (`raw / 100.0`; display rounded up with `ceil(raw / 100.0)`) |
 | `17` | 1 | bitfield | Status flags | Bit 3 (`0x08`): `BatteryLevel` (`1 = OK`, `0 = Low/Damaged`)<br>Bit 2 (`0x04`): `IsCupPresent`<br>Bits 0..1 (`0x03`): `LockMode` (`0=Off`, `1=On`, `2=Locked`) |
 | `18..21` | 4 | `int32_be` | `AvailableDoseCount` | *(Present if `len > 21`)* Refilled dose budget = `raw / 100.0` |
 | `22..23` | 2 | `int16_be` | `LastRefillDate` | *(Present if `len >= 26`)* Packed 16-bit date: `year = 2000 + (v >> 9)`, `month = (v >> 5) & 0x0F`, `day = v & 0x1F` |
 | `24..25` | 2 | `int16_be` | `LastBurrChangeDate` | *(Present if `len >= 26` and `v > 0`)* Same 16-bit packed date |
 
-#### Burr Wear / Remaining Blade Life Calculation (`SmartDevice.RemainingBladeLife`)
+#### Burr Wear / Remaining Blade Life Calculation
 Burr life percentage is computed as:
 
 ```text
 remaining_blade_life_pct = (grinder_remaining_hours / max_hours_for_model_and_burr_type) * 100.0
 ```
 
-Rated burr hours by model (`SmartDevice.modelGrinderMap`, normalized uppercase):
+Rated burr hours by model (normalized uppercase):
 
 | Model Key (Uppercase) | Standard (h) | PVD (h) |
 | :--- | :---: | :---: |
@@ -193,7 +183,7 @@ Rated burr hours by model (`SmartDevice.modelGrinderMap`, normalized uppercase):
 
 ---
 
-### 5.2 `GetGrindingConfiguration` (`0x0C`) / `SetGrindingConfiguration` (`0x0B`) — Dose Presets (17 Bytes)
+### 4.2 `GetGrindingConfiguration` (`0x0C`) / `SetGrindingConfiguration` (`0x0B`) — Dose Presets (17 Bytes)
 
 Both reading (`0x0C`) and writing (`0x0B`) use the exact same **17-byte binary payload**:
 
@@ -218,10 +208,10 @@ Both reading (`0x0C`) and writing (`0x0B`) use the exact same **17-byte binary p
 
 ---
 
-### 5.3 Service, Refill & WLAN Commands
+### 4.3 Service, Refill & WLAN Commands
 
 - **`GetServiceInfo` (`0x0A`) / `SetServiceInfo` (`0x09`):**
-  ASCII `<pin><sep><contact_phone>`. App validates PIN length `== 4` digits before writing.
+  ASCII `<pin><sep><contact_phone>`. PIN length must be `4` digits before writing.
 - **`Refill` (`0x0F`):**
   - Request (6 bytes): `uint32_be(int(doses * 100))` + packed 2-byte date:
     `b4 = ((year - 2000) << 1) + (month >> 3)`, `b5 = ((month << 5) & 0xFF) + (day & 0x1F)`.
@@ -234,10 +224,10 @@ Both reading (`0x0C`) and writing (`0x0B`) use the exact same **17-byte binary p
 
 ---
 
-### 5.4 Grinding & Refill Logs
+### 4.4 Grinding & Refill Logs
 
 - **`GetLogSize` (`0x05`):** Request 1 byte `filter` (`0=AnyPage`, `1=UnreadPage`); response 3-byte big-endian record count.
-- **`GetLogItems` (`0x04`):** Request 5 bytes: `filter:u8`, `last_index:u24_be`, `count:u8` (app fetches pages of up to 100 items backwards from `last_index`).
+- **`GetLogItems` (`0x04`):** Request 5 bytes: `filter:u8`, `last_index:u24_be`, `count:u8` (typically fetched in pages of up to 100 items backwards from `last_index`).
   - **Rev2 record (10 bytes):**
     - `0..3`: `uint32_be` `DoseCount` (`/ 100.0`)
     - `4..7`: bit-packed timestamp & `DoseType`:
@@ -258,30 +248,17 @@ Both reading (`0x0C`) and writing (`0x0B`) use the exact same **17-byte binary p
 
 ---
 
-### 5.5 Firmware Upload (`UpdateFirmware`, `0x02`)
+### 4.5 Firmware Upload (`UpdateFirmware`, `0x02`)
 
-Firmware binaries (`.mem`) are split into **256-byte** segments (`segment_index = 0 .. N - 1`, `N = ceil(len / 256)`), each prefixed with `uint16_be(segment_index)` (max `258` payload bytes per packet). The official app uses two manufacturer-specific transfer loops over a **single persistent TCP `7758` connection**:
+Firmware binaries (`.mem`) are split into **256-byte** segments (`segment_index = 0 .. N - 1`, `N = ceil(len / 256)`), each prefixed with `uint16_be(segment_index)` (max `258` payload bytes per packet). Two manufacturer-specific transfer loops are used over a **single persistent TCP `7758` connection**:
 
-- **`ELEMASTER` (`DeviceRev2.UploadFirmwareAsync`, `CustomSocketClient`):**
+- **`ELEMASTER`:**
   - Sends `N` segment packets **without** the trailing 0-length terminator packet, with `SequenceNumber = 0` on every frame.
   - Operates stop-and-wait, reading the response frame after each packet.
   - On `AcknowledgeOk` (`0x00`): advances to the next segment.
-  - On `0x80`/`0x81` at segment `0`: advances to segment `1` (matching app quirk).
+  - On `0x80`/`0x81` at segment `0`: advances to segment `1` (advances past chunk-0 NACK).
   - On `0x80`/`0x81` at segment `> 0` (or socket error): resets to segment `0` and retries from the beginning (up to 3 attempts).
-- **`SYEN` (`DeviceRev2.UploadFirmwareSyenAsync`, `SocketClient`):**
+- **`SYEN`:**
   - Sends all `N` segment packets **plus** the final 0-length `UpdateFirmware` terminator packet (`N + 1` packets total), with `SequenceNumber` incrementing `mod 256` per packet.
   - Stops immediately if any packet returns a non-`0x00` ACK.
 - **Note:** Uploading stages the firmware image on the grinder; applying the update is confirmed directly on the grinder's display.
-
----
-
-## 6. Notable Quirks in the Official App
-
-1. **Rev3 `GetModel` ASCII Corruption (`GetModelResponseMaskRev3.cs`):** The app splits `response.StringData` using `Encoding.ASCII` (`0x00`-delimited) and converts `array[6]` back with `Encoding.ASCII.GetBytes(...)`, which turns any byte `>= 0x80` in the 26-byte telemetry block into `'?'` (`0x3F`). Parsing directly from raw `bytes.split(b'\x00', 6)` avoids this bug completely.
-2. **Rev2 `GrinderRemainingTime` 2-Byte Copy (`GetModelResponseMask.cs`):** The Rev2 mask copies only 2 bytes (`[1..2]`) into a 4-byte buffer before reversing, whereas the wire format carries a full 4-byte `uint32_be` at `[1..4]` (just like Rev3). Reading all 4 bytes big-endian gives the true remaining time.
-3. **`GetLogSize` Multiplier (`GetLogSizeResponseMask.cs`):** The app computes `65535 * b0 + 256 * b1 + b2` instead of `65536 * b0 + 256 * b1 + b2` (off by 1 per 65,536 records).
-4. **`PartialDoseCount` Offset (`SmartGrinder.cs`):** When `PartialDoseCount > 0`, the UI subtracts `1` (`physicalDevice.PartialDoseCount - 1`) before display. Our bridge reports the raw device counter.
-5. **`SetDateTime` Precedence Bug (`SetDateTimeCommand.cs`):** Operator precedence errors in `15 + year << 4`, `2 + day << 3`, and `63 + hour << 6` corrupt packed date/time writes in the app.
-6. **`DoseLogItem.buildRev3` Byte 4 Bit 3 Overlap (`DoseLogItem.cs`):** `UnitType` reads `(b4 >> 3) & 1`, while `Year` still masks `b4 & 0x1F` without clearing bit 3.
-7. **`SetWlan` Static IP Fallback Bug (`GetWlanResponseMask.cs`):** Checks `string.IsNullOrEmpty(text2)` instead of `staticGatewayAddress`, and assigns `staticGatewayAddress = "0.0.0.0"` instead of `text3` for netmask.
-8. **`modelGrinderMap` Case Mismatch (`SmartDevice.cs`):** `"Mini"` was inserted without `.ToUpper()` while lookups use `Model.ToUpper()`, so non-`g` `"Mini"` returns `0%` blade life in the app. `"Mini g"` uses `.ToUpper()` (`"MINI G"`) and resolves cleanly to `(50, 150)`.

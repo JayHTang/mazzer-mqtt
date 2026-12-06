@@ -1,4 +1,5 @@
-# Reverse-engineered APK & decompiled binaries (keep local)
+# Local notes & untracked workspace files
+LOCAL_NOTES.md
 apk/
 decompiled/
 *.apk

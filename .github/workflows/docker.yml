@@ -4,6 +4,14 @@ on:
   push:
     branches:
       - master
+    paths:
+      - "mazzer_mqtt/**"
+      - "tests/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - ".github/workflows/docker.yml"
 
 jobs:
   test:

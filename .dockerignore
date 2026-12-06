@@ -1,5 +1,6 @@
 .git/
 .github/
+LOCAL_NOTES.md
 apk/
 decompiled/
 tests/
