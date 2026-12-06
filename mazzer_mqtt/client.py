@@ -13,7 +13,6 @@ from .protocol import (
     AD_HOC_IP,
     DEFAULT_TCP_PORT,
     DISCOVERY_UDP_PORT,
-    AcknowledgeValue,
     CommandCode,
     CommandResponse,
     DoseLogItem,
@@ -38,6 +37,13 @@ from .protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _format_network_error(exc: Exception) -> str:
+    if isinstance(exc, asyncio.TimeoutError):
+        return "timed out"
+    msg = str(exc).strip()
+    return msg or type(exc).__name__
 
 
 class MazzerError(Exception):
@@ -156,6 +162,19 @@ class MazzerClient:
         self._sequence_number = (self._sequence_number + 1) & 0xFF
         return seq
 
+    async def _read_frame_from_stream(
+        self, reader: asyncio.StreamReader, timeout: float
+    ) -> CommandResponse:
+        header = await asyncio.wait_for(reader.readexactly(3), timeout=timeout)
+        payload_len = (header[1] << 8) | header[2]
+        rest = await asyncio.wait_for(
+            reader.readexactly(payload_len + 3), timeout=timeout
+        )
+        try:
+            return parse_response(header + rest)
+        except ProtocolError as exc:
+            raise MazzerProtocolError(str(exc)) from exc
+
     async def _send_unlocked(
         self,
         command_code: int,
@@ -173,20 +192,10 @@ class MazzerClient:
             )
             writer.write(frame)
             await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-
-            header = await asyncio.wait_for(
-                reader.readexactly(3),
-                timeout=self.read_timeout,
-            )
-            payload_len = (header[1] << 8) | header[2]
-            rest = await asyncio.wait_for(
-                reader.readexactly(payload_len + 3),
-                timeout=self.read_timeout,
-            )
-            raw_response = header + rest
+            response = await self._read_frame_from_stream(reader, self.read_timeout)
         except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError) as exc:
             raise MazzerConnectionError(
-                f"Failed communicating with {self.host}:{self.port}: {exc}"
+                f"Failed communicating with {self.host}:{self.port}: {_format_network_error(exc)}"
             ) from exc
         finally:
             if writer is not None:
@@ -195,11 +204,6 @@ class MazzerClient:
                     await writer.wait_closed()
                 except OSError:
                     pass
-
-        try:
-            response = parse_response(raw_response)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
 
         if not response.ok:
             msg = response.error_message or response.acknowledge.name
@@ -246,256 +250,6 @@ class MazzerClient:
             except ProtocolError as exc:
                 raise MazzerProtocolError(str(exc)) from exc
 
-    async def fetch_recent_logs(
-        self,
-        last_known_size: int | None = None,
-        max_initial_fetch: int = 100,
-        command_version: int | None = None,
-    ) -> tuple[int, list[DoseLogItem]]:
-        """Incrementally fetch recent DoseLogItems only when log size increases."""
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            size_resp = await self._send_unlocked(
-                CommandCode.GET_LOG_SIZE, ver, bytes([int(LogFilter.ANY_PAGE)])
-            )
-            try:
-                total_size = parse_log_size(size_resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-            if total_size == 0:
-                return 0, []
-
-            if last_known_size is None or total_size < last_known_size:
-                count = min(total_size, max_initial_fetch, 100)
-            elif total_size == last_known_size:
-                return total_size, []
-            else:
-                count = min(total_size - last_known_size, 100)
-
-            payload = (
-                bytes([int(LogFilter.ANY_PAGE)])
-                + (total_size - 1).to_bytes(3, "big")
-                + bytes([count])
-            )
-            items_resp = await self._send_unlocked(CommandCode.GET_LOG_ITEMS, ver, payload)
-            try:
-                items = parse_log_items(items_resp.data, ver)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-            return total_size, items
-
-    async def refill_doses(
-        self,
-        doses: float,
-        refill_date: date | None = None,
-        command_version: int | None = None,
-    ) -> float:
-        """Add refilled doses via RefillCommand (opcode 15) and return remaining doses."""
-        try:
-            payload = encode_refill(doses, refill_date)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            resp = await self._send_unlocked(CommandCode.REFILL, ver, payload)
-            try:
-                return parse_refill_response(resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-    async def _read_frame_from_stream(
-        self, reader: asyncio.StreamReader, timeout: float
-    ) -> CommandResponse:
-        header = await asyncio.wait_for(reader.readexactly(3), timeout=timeout)
-        payload_len = (header[1] << 8) | header[2]
-        rest = await asyncio.wait_for(
-            reader.readexactly(payload_len + 3), timeout=timeout
-        )
-        try:
-            return parse_response(header + rest)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-    async def upload_firmware(
-        self,
-        payload: bytes,
-        *,
-        manufacturer: str | None = None,
-        command_version: int | None = None,
-        progress_cb: Callable[[float, int, int], None] | None = None,
-        chunk_timeout: float = 30.0,
-        max_retries: int = 3,
-    ) -> int:
-        """Upload a .mem firmware image via opcode 0x02 matching ELEMASTER or SYEN."""
-        if not payload:
-            raise MazzerProtocolError("Firmware payload cannot be empty")
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            mfg = manufacturer
-            if mfg is None:
-                model_resp = await self._send_unlocked(CommandCode.GET_MODEL, ver)
-                try:
-                    mfg = parse_get_model(model_resp.data, ver).manufacturer
-                except ProtocolError as exc:
-                    raise MazzerProtocolError(str(exc)) from exc
-
-            is_syen = mfg.strip().upper() == "SYEN"
-            if is_syen:
-                packets = build_firmware_packets(
-                    payload,
-                    ver,
-                    include_terminator=True,
-                    start_sequence=self._sequence_number,
-                )
-                self._sequence_number = (self._sequence_number + len(packets)) & 0xFF
-                return await self._upload_syen_unlocked(
-                    packets, progress_cb=progress_cb, chunk_timeout=chunk_timeout
-                )
-
-            packets = build_firmware_packets(
-                payload,
-                ver,
-                include_terminator=False,
-                start_sequence=None,
-            )
-            return await self._upload_elemaster_unlocked(
-                packets,
-                progress_cb=progress_cb,
-                chunk_timeout=chunk_timeout,
-                max_retries=max_retries,
-            )
-
-    async def _upload_syen_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None] | None,
-        chunk_timeout: float,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        writer: asyncio.StreamWriter | None = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=self.connect_timeout,
-            )
-            for idx, frame in enumerate(packets, start=1):
-                writer.write(frame)
-                await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                if not resp.ok:
-                    msg = resp.error_message or resp.acknowledge.name
-                    raise MazzerCommandRejectedError(
-                        f"Firmware chunk {idx - 1}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                if progress_cb is not None:
-                    progress_cb(idx / total, idx, total)
-        except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError) as exc:
-            raise MazzerConnectionError(
-                f"Firmware upload connection error with {self.host}:{self.port}: {exc}"
-            ) from exc
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except OSError:
-                    pass
-        return total
-
-    async def _upload_elemaster_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None],
-        chunk_timeout: float,
-        max_retries: int,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        attempts_left = max_retries
-        last_error: Exception | None = None
-
-        while attempts_left > 0:
-            writer: asyncio.StreamWriter | None = None
-            idx = 0
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.host, self.port),
-                    timeout=self.connect_timeout,
-                )
-                while idx < total:
-                    writer.write(packets[idx])
-                    await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                    resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                    if resp.ok:
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    if idx == 0:
-                        # Matches DeviceRev2.UploadFirmwareAsync chunk-0 NACK/NAN behavior
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    msg = resp.error_message or resp.acknowledge.name
-                    last_error = MazzerCommandRejectedError(
-                        f"Firmware chunk {idx}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                    attempts_left -= 1
-                    if progress_cb is not None:
-                        progress_cb(0.0, 0, total)
-                    break
-
-                if idx == total:
-                    return total
-            except (
-                asyncio.TimeoutError,
-                OSError,
-                asyncio.IncompleteReadError,
-                MazzerProtocolError,
-            ) as exc:
-                last_error = MazzerConnectionError(
-                    f"Firmware upload error with {self.host}:{self.port} at chunk {idx}/{total}: {exc}"
-                )
-                attempts_left -= 1
-                if progress_cb is not None and attempts_left > 0:
-                    progress_cb(0.0, 0, total)
-            finally:
-                if writer is not None:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except OSError:
-                        pass
-
-        if isinstance(last_error, MazzerError):
-            raise last_error
-        raise MazzerConnectionError("Firmware upload failed after retries")
-
     async def get_grinding_configuration(
         self, command_version: int | None = None
     ) -> GrindingConfiguration:
@@ -511,256 +265,6 @@ class MazzerClient:
                 return parse_grinding_configuration(resp.data)
             except ProtocolError as exc:
                 raise MazzerProtocolError(str(exc)) from exc
-
-    async def fetch_recent_logs(
-        self,
-        last_known_size: int | None = None,
-        max_initial_fetch: int = 100,
-        command_version: int | None = None,
-    ) -> tuple[int, list[DoseLogItem]]:
-        """Incrementally fetch recent DoseLogItems only when log size increases."""
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            size_resp = await self._send_unlocked(
-                CommandCode.GET_LOG_SIZE, ver, bytes([int(LogFilter.ANY_PAGE)])
-            )
-            try:
-                total_size = parse_log_size(size_resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-            if total_size == 0:
-                return 0, []
-
-            if last_known_size is None or total_size < last_known_size:
-                count = min(total_size, max_initial_fetch, 100)
-            elif total_size == last_known_size:
-                return total_size, []
-            else:
-                count = min(total_size - last_known_size, 100)
-
-            payload = (
-                bytes([int(LogFilter.ANY_PAGE)])
-                + (total_size - 1).to_bytes(3, "big")
-                + bytes([count])
-            )
-            items_resp = await self._send_unlocked(CommandCode.GET_LOG_ITEMS, ver, payload)
-            try:
-                items = parse_log_items(items_resp.data, ver)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-            return total_size, items
-
-    async def refill_doses(
-        self,
-        doses: float,
-        refill_date: date | None = None,
-        command_version: int | None = None,
-    ) -> float:
-        """Add refilled doses via RefillCommand (opcode 15) and return remaining doses."""
-        try:
-            payload = encode_refill(doses, refill_date)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            resp = await self._send_unlocked(CommandCode.REFILL, ver, payload)
-            try:
-                return parse_refill_response(resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-    async def _read_frame_from_stream(
-        self, reader: asyncio.StreamReader, timeout: float
-    ) -> CommandResponse:
-        header = await asyncio.wait_for(reader.readexactly(3), timeout=timeout)
-        payload_len = (header[1] << 8) | header[2]
-        rest = await asyncio.wait_for(
-            reader.readexactly(payload_len + 3), timeout=timeout
-        )
-        try:
-            return parse_response(header + rest)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-    async def upload_firmware(
-        self,
-        payload: bytes,
-        *,
-        manufacturer: str | None = None,
-        command_version: int | None = None,
-        progress_cb: Callable[[float, int, int], None] | None = None,
-        chunk_timeout: float = 30.0,
-        max_retries: int = 3,
-    ) -> int:
-        """Upload a .mem firmware image via opcode 0x02 matching ELEMASTER or SYEN."""
-        if not payload:
-            raise MazzerProtocolError("Firmware payload cannot be empty")
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            mfg = manufacturer
-            if mfg is None:
-                model_resp = await self._send_unlocked(CommandCode.GET_MODEL, ver)
-                try:
-                    mfg = parse_get_model(model_resp.data, ver).manufacturer
-                except ProtocolError as exc:
-                    raise MazzerProtocolError(str(exc)) from exc
-
-            is_syen = mfg.strip().upper() == "SYEN"
-            if is_syen:
-                packets = build_firmware_packets(
-                    payload,
-                    ver,
-                    include_terminator=True,
-                    start_sequence=self._sequence_number,
-                )
-                self._sequence_number = (self._sequence_number + len(packets)) & 0xFF
-                return await self._upload_syen_unlocked(
-                    packets, progress_cb=progress_cb, chunk_timeout=chunk_timeout
-                )
-
-            packets = build_firmware_packets(
-                payload,
-                ver,
-                include_terminator=False,
-                start_sequence=None,
-            )
-            return await self._upload_elemaster_unlocked(
-                packets,
-                progress_cb=progress_cb,
-                chunk_timeout=chunk_timeout,
-                max_retries=max_retries,
-            )
-
-    async def _upload_syen_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None] | None,
-        chunk_timeout: float,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        writer: asyncio.StreamWriter | None = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=self.connect_timeout,
-            )
-            for idx, frame in enumerate(packets, start=1):
-                writer.write(frame)
-                await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                if not resp.ok:
-                    msg = resp.error_message or resp.acknowledge.name
-                    raise MazzerCommandRejectedError(
-                        f"Firmware chunk {idx - 1}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                if progress_cb is not None:
-                    progress_cb(idx / total, idx, total)
-        except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError) as exc:
-            raise MazzerConnectionError(
-                f"Firmware upload connection error with {self.host}:{self.port}: {exc}"
-            ) from exc
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except OSError:
-                    pass
-        return total
-
-    async def _upload_elemaster_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None],
-        chunk_timeout: float,
-        max_retries: int,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        attempts_left = max_retries
-        last_error: Exception | None = None
-
-        while attempts_left > 0:
-            writer: asyncio.StreamWriter | None = None
-            idx = 0
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.host, self.port),
-                    timeout=self.connect_timeout,
-                )
-                while idx < total:
-                    writer.write(packets[idx])
-                    await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                    resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                    if resp.ok:
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    if idx == 0:
-                        # Matches DeviceRev2.UploadFirmwareAsync chunk-0 NACK/NAN behavior
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    msg = resp.error_message or resp.acknowledge.name
-                    last_error = MazzerCommandRejectedError(
-                        f"Firmware chunk {idx}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                    attempts_left -= 1
-                    if progress_cb is not None:
-                        progress_cb(0.0, 0, total)
-                    break
-
-                if idx == total:
-                    return total
-            except (
-                asyncio.TimeoutError,
-                OSError,
-                asyncio.IncompleteReadError,
-                MazzerProtocolError,
-            ) as exc:
-                last_error = MazzerConnectionError(
-                    f"Firmware upload error with {self.host}:{self.port} at chunk {idx}/{total}: {exc}"
-                )
-                attempts_left -= 1
-                if progress_cb is not None and attempts_left > 0:
-                    progress_cb(0.0, 0, total)
-            finally:
-                if writer is not None:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except OSError:
-                        pass
-
-        if isinstance(last_error, MazzerError):
-            raise last_error
-        raise MazzerConnectionError("Firmware upload failed after retries")
 
     async def set_grinding_configuration(
         self,
@@ -806,256 +310,6 @@ class MazzerClient:
             except ProtocolError as exc:
                 raise MazzerProtocolError(str(exc)) from exc
 
-    async def fetch_recent_logs(
-        self,
-        last_known_size: int | None = None,
-        max_initial_fetch: int = 100,
-        command_version: int | None = None,
-    ) -> tuple[int, list[DoseLogItem]]:
-        """Incrementally fetch recent DoseLogItems only when log size increases."""
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            size_resp = await self._send_unlocked(
-                CommandCode.GET_LOG_SIZE, ver, bytes([int(LogFilter.ANY_PAGE)])
-            )
-            try:
-                total_size = parse_log_size(size_resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-            if total_size == 0:
-                return 0, []
-
-            if last_known_size is None or total_size < last_known_size:
-                count = min(total_size, max_initial_fetch, 100)
-            elif total_size == last_known_size:
-                return total_size, []
-            else:
-                count = min(total_size - last_known_size, 100)
-
-            payload = (
-                bytes([int(LogFilter.ANY_PAGE)])
-                + (total_size - 1).to_bytes(3, "big")
-                + bytes([count])
-            )
-            items_resp = await self._send_unlocked(CommandCode.GET_LOG_ITEMS, ver, payload)
-            try:
-                items = parse_log_items(items_resp.data, ver)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-            return total_size, items
-
-    async def refill_doses(
-        self,
-        doses: float,
-        refill_date: date | None = None,
-        command_version: int | None = None,
-    ) -> float:
-        """Add refilled doses via RefillCommand (opcode 15) and return remaining doses."""
-        try:
-            payload = encode_refill(doses, refill_date)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            resp = await self._send_unlocked(CommandCode.REFILL, ver, payload)
-            try:
-                return parse_refill_response(resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-    async def _read_frame_from_stream(
-        self, reader: asyncio.StreamReader, timeout: float
-    ) -> CommandResponse:
-        header = await asyncio.wait_for(reader.readexactly(3), timeout=timeout)
-        payload_len = (header[1] << 8) | header[2]
-        rest = await asyncio.wait_for(
-            reader.readexactly(payload_len + 3), timeout=timeout
-        )
-        try:
-            return parse_response(header + rest)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-    async def upload_firmware(
-        self,
-        payload: bytes,
-        *,
-        manufacturer: str | None = None,
-        command_version: int | None = None,
-        progress_cb: Callable[[float, int, int], None] | None = None,
-        chunk_timeout: float = 30.0,
-        max_retries: int = 3,
-    ) -> int:
-        """Upload a .mem firmware image via opcode 0x02 matching ELEMASTER or SYEN."""
-        if not payload:
-            raise MazzerProtocolError("Firmware payload cannot be empty")
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            mfg = manufacturer
-            if mfg is None:
-                model_resp = await self._send_unlocked(CommandCode.GET_MODEL, ver)
-                try:
-                    mfg = parse_get_model(model_resp.data, ver).manufacturer
-                except ProtocolError as exc:
-                    raise MazzerProtocolError(str(exc)) from exc
-
-            is_syen = mfg.strip().upper() == "SYEN"
-            if is_syen:
-                packets = build_firmware_packets(
-                    payload,
-                    ver,
-                    include_terminator=True,
-                    start_sequence=self._sequence_number,
-                )
-                self._sequence_number = (self._sequence_number + len(packets)) & 0xFF
-                return await self._upload_syen_unlocked(
-                    packets, progress_cb=progress_cb, chunk_timeout=chunk_timeout
-                )
-
-            packets = build_firmware_packets(
-                payload,
-                ver,
-                include_terminator=False,
-                start_sequence=None,
-            )
-            return await self._upload_elemaster_unlocked(
-                packets,
-                progress_cb=progress_cb,
-                chunk_timeout=chunk_timeout,
-                max_retries=max_retries,
-            )
-
-    async def _upload_syen_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None] | None,
-        chunk_timeout: float,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        writer: asyncio.StreamWriter | None = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=self.connect_timeout,
-            )
-            for idx, frame in enumerate(packets, start=1):
-                writer.write(frame)
-                await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                if not resp.ok:
-                    msg = resp.error_message or resp.acknowledge.name
-                    raise MazzerCommandRejectedError(
-                        f"Firmware chunk {idx - 1}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                if progress_cb is not None:
-                    progress_cb(idx / total, idx, total)
-        except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError) as exc:
-            raise MazzerConnectionError(
-                f"Firmware upload connection error with {self.host}:{self.port}: {exc}"
-            ) from exc
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except OSError:
-                    pass
-        return total
-
-    async def _upload_elemaster_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None],
-        chunk_timeout: float,
-        max_retries: int,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        attempts_left = max_retries
-        last_error: Exception | None = None
-
-        while attempts_left > 0:
-            writer: asyncio.StreamWriter | None = None
-            idx = 0
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.host, self.port),
-                    timeout=self.connect_timeout,
-                )
-                while idx < total:
-                    writer.write(packets[idx])
-                    await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                    resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                    if resp.ok:
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    if idx == 0:
-                        # Matches DeviceRev2.UploadFirmwareAsync chunk-0 NACK/NAN behavior
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    msg = resp.error_message or resp.acknowledge.name
-                    last_error = MazzerCommandRejectedError(
-                        f"Firmware chunk {idx}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                    attempts_left -= 1
-                    if progress_cb is not None:
-                        progress_cb(0.0, 0, total)
-                    break
-
-                if idx == total:
-                    return total
-            except (
-                asyncio.TimeoutError,
-                OSError,
-                asyncio.IncompleteReadError,
-                MazzerProtocolError,
-            ) as exc:
-                last_error = MazzerConnectionError(
-                    f"Firmware upload error with {self.host}:{self.port} at chunk {idx}/{total}: {exc}"
-                )
-                attempts_left -= 1
-                if progress_cb is not None and attempts_left > 0:
-                    progress_cb(0.0, 0, total)
-            finally:
-                if writer is not None:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except OSError:
-                        pass
-
-        if isinstance(last_error, MazzerError):
-            raise last_error
-        raise MazzerConnectionError("Firmware upload failed after retries")
-
     async def get_log_size(
         self,
         log_filter: LogFilter = LogFilter.ANY_PAGE,
@@ -1075,256 +329,6 @@ class MazzerClient:
                 return parse_log_size(resp.data)
             except ProtocolError as exc:
                 raise MazzerProtocolError(str(exc)) from exc
-
-    async def fetch_recent_logs(
-        self,
-        last_known_size: int | None = None,
-        max_initial_fetch: int = 100,
-        command_version: int | None = None,
-    ) -> tuple[int, list[DoseLogItem]]:
-        """Incrementally fetch recent DoseLogItems only when log size increases."""
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            size_resp = await self._send_unlocked(
-                CommandCode.GET_LOG_SIZE, ver, bytes([int(LogFilter.ANY_PAGE)])
-            )
-            try:
-                total_size = parse_log_size(size_resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-            if total_size == 0:
-                return 0, []
-
-            if last_known_size is None or total_size < last_known_size:
-                count = min(total_size, max_initial_fetch, 100)
-            elif total_size == last_known_size:
-                return total_size, []
-            else:
-                count = min(total_size - last_known_size, 100)
-
-            payload = (
-                bytes([int(LogFilter.ANY_PAGE)])
-                + (total_size - 1).to_bytes(3, "big")
-                + bytes([count])
-            )
-            items_resp = await self._send_unlocked(CommandCode.GET_LOG_ITEMS, ver, payload)
-            try:
-                items = parse_log_items(items_resp.data, ver)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-            return total_size, items
-
-    async def refill_doses(
-        self,
-        doses: float,
-        refill_date: date | None = None,
-        command_version: int | None = None,
-    ) -> float:
-        """Add refilled doses via RefillCommand (opcode 15) and return remaining doses."""
-        try:
-            payload = encode_refill(doses, refill_date)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            resp = await self._send_unlocked(CommandCode.REFILL, ver, payload)
-            try:
-                return parse_refill_response(resp.data)
-            except ProtocolError as exc:
-                raise MazzerProtocolError(str(exc)) from exc
-
-    async def _read_frame_from_stream(
-        self, reader: asyncio.StreamReader, timeout: float
-    ) -> CommandResponse:
-        header = await asyncio.wait_for(reader.readexactly(3), timeout=timeout)
-        payload_len = (header[1] << 8) | header[2]
-        rest = await asyncio.wait_for(
-            reader.readexactly(payload_len + 3), timeout=timeout
-        )
-        try:
-            return parse_response(header + rest)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
-    async def upload_firmware(
-        self,
-        payload: bytes,
-        *,
-        manufacturer: str | None = None,
-        command_version: int | None = None,
-        progress_cb: Callable[[float, int, int], None] | None = None,
-        chunk_timeout: float = 30.0,
-        max_retries: int = 3,
-    ) -> int:
-        """Upload a .mem firmware image via opcode 0x02 matching ELEMASTER or SYEN."""
-        if not payload:
-            raise MazzerProtocolError("Firmware payload cannot be empty")
-
-        async with self._io_lock:
-            ver = (
-                command_version
-                if command_version is not None
-                else await self._ensure_version_unlocked()
-            )
-            mfg = manufacturer
-            if mfg is None:
-                model_resp = await self._send_unlocked(CommandCode.GET_MODEL, ver)
-                try:
-                    mfg = parse_get_model(model_resp.data, ver).manufacturer
-                except ProtocolError as exc:
-                    raise MazzerProtocolError(str(exc)) from exc
-
-            is_syen = mfg.strip().upper() == "SYEN"
-            if is_syen:
-                packets = build_firmware_packets(
-                    payload,
-                    ver,
-                    include_terminator=True,
-                    start_sequence=self._sequence_number,
-                )
-                self._sequence_number = (self._sequence_number + len(packets)) & 0xFF
-                return await self._upload_syen_unlocked(
-                    packets, progress_cb=progress_cb, chunk_timeout=chunk_timeout
-                )
-
-            packets = build_firmware_packets(
-                payload,
-                ver,
-                include_terminator=False,
-                start_sequence=None,
-            )
-            return await self._upload_elemaster_unlocked(
-                packets,
-                progress_cb=progress_cb,
-                chunk_timeout=chunk_timeout,
-                max_retries=max_retries,
-            )
-
-    async def _upload_syen_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None] | None,
-        chunk_timeout: float,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        writer: asyncio.StreamWriter | None = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=self.connect_timeout,
-            )
-            for idx, frame in enumerate(packets, start=1):
-                writer.write(frame)
-                await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                if not resp.ok:
-                    msg = resp.error_message or resp.acknowledge.name
-                    raise MazzerCommandRejectedError(
-                        f"Firmware chunk {idx - 1}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                if progress_cb is not None:
-                    progress_cb(idx / total, idx, total)
-        except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError) as exc:
-            raise MazzerConnectionError(
-                f"Firmware upload connection error with {self.host}:{self.port}: {exc}"
-            ) from exc
-        finally:
-            if writer is not None:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except OSError:
-                    pass
-        return total
-
-    async def _upload_elemaster_unlocked(
-        self,
-        packets: list[bytes],
-        *,
-        progress_cb: Callable[[float, int, int], None],
-        chunk_timeout: float,
-        max_retries: int,
-    ) -> int:
-        total = len(packets)
-        if progress_cb is not None:
-            progress_cb(0.0, 0, total)
-
-        attempts_left = max_retries
-        last_error: Exception | None = None
-
-        while attempts_left > 0:
-            writer: asyncio.StreamWriter | None = None
-            idx = 0
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.host, self.port),
-                    timeout=self.connect_timeout,
-                )
-                while idx < total:
-                    writer.write(packets[idx])
-                    await asyncio.wait_for(writer.drain(), timeout=self.connect_timeout)
-                    resp = await self._read_frame_from_stream(reader, chunk_timeout)
-                    if resp.ok:
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    if idx == 0:
-                        # Matches DeviceRev2.UploadFirmwareAsync chunk-0 NACK/NAN behavior
-                        idx += 1
-                        if progress_cb is not None:
-                            progress_cb(idx / total, idx, total)
-                        continue
-
-                    msg = resp.error_message or resp.acknowledge.name
-                    last_error = MazzerCommandRejectedError(
-                        f"Firmware chunk {idx}/{total} rejected ({resp.acknowledge.name}): {msg}"
-                    )
-                    attempts_left -= 1
-                    if progress_cb is not None:
-                        progress_cb(0.0, 0, total)
-                    break
-
-                if idx == total:
-                    return total
-            except (
-                asyncio.TimeoutError,
-                OSError,
-                asyncio.IncompleteReadError,
-                MazzerProtocolError,
-            ) as exc:
-                last_error = MazzerConnectionError(
-                    f"Firmware upload error with {self.host}:{self.port} at chunk {idx}/{total}: {exc}"
-                )
-                attempts_left -= 1
-                if progress_cb is not None and attempts_left > 0:
-                    progress_cb(0.0, 0, total)
-            finally:
-                if writer is not None:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except OSError:
-                        pass
-
-        if isinstance(last_error, MazzerError):
-            raise last_error
-        raise MazzerConnectionError("Firmware upload failed after retries")
 
     async def get_log_items(
         self,
@@ -1422,19 +426,6 @@ class MazzerClient:
             except ProtocolError as exc:
                 raise MazzerProtocolError(str(exc)) from exc
 
-    async def _read_frame_from_stream(
-        self, reader: asyncio.StreamReader, timeout: float
-    ) -> CommandResponse:
-        header = await asyncio.wait_for(reader.readexactly(3), timeout=timeout)
-        payload_len = (header[1] << 8) | header[2]
-        rest = await asyncio.wait_for(
-            reader.readexactly(payload_len + 3), timeout=timeout
-        )
-        try:
-            return parse_response(header + rest)
-        except ProtocolError as exc:
-            raise MazzerProtocolError(str(exc)) from exc
-
     async def upload_firmware(
         self,
         payload: bytes,
@@ -1519,7 +510,7 @@ class MazzerClient:
                     progress_cb(idx / total, idx, total)
         except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError) as exc:
             raise MazzerConnectionError(
-                f"Firmware upload connection error with {self.host}:{self.port}: {exc}"
+                f"Firmware upload connection error with {self.host}:{self.port}: {_format_network_error(exc)}"
             ) from exc
         finally:
             if writer is not None:
@@ -1534,7 +525,7 @@ class MazzerClient:
         self,
         packets: list[bytes],
         *,
-        progress_cb: Callable[[float, int, int], None],
+        progress_cb: Callable[[float, int, int], None] | None,
         chunk_timeout: float,
         max_retries: int,
     ) -> int:
@@ -1588,7 +579,7 @@ class MazzerClient:
                 MazzerProtocolError,
             ) as exc:
                 last_error = MazzerConnectionError(
-                    f"Firmware upload error with {self.host}:{self.port} at chunk {idx}/{total}: {exc}"
+                    f"Firmware upload error with {self.host}:{self.port} at chunk {idx}/{total}: {_format_network_error(exc)}"
                 )
                 attempts_left -= 1
                 if progress_cb is not None and attempts_left > 0:

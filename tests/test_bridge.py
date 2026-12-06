@@ -87,6 +87,10 @@ class FakeMqttClient:
         self.published: list[tuple[str, str, int, bool]] = []
         self.latest_by_topic: dict[str, str] = {}
         self.subscriptions: list[tuple[str, int]] = []
+        self.connected: bool = True
+
+    def is_connected(self) -> bool:
+        return self.connected
 
     def publish(self, topic: str, payload=None, qos: int = 0, retain: bool = False):
         text = payload.decode("utf-8") if isinstance(payload, bytes) else str(payload)
@@ -320,6 +324,32 @@ class TestBridgeLifecycleAndCommands(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await bridge.poll_once())
         self.assertEqual(fake_mqtt.latest_by_topic[avail_topic], "online")
         self.assertIs(bridge.grinder_online, True)
+
+    async def test_mqtt_resubscribes_after_reconnect(self) -> None:
+        fake_mqtt = FakeMqttClient()
+        fake_mqtt.connected = False
+        fake_client = FakeGrinderClient()
+        cfg = BridgeConfig(mazzer_host="192.168.1.50", mqtt_base_topic="mazzer")
+        bridge = MazzerMqttBridge(cfg, grinder_client=fake_client, mqtt_client=fake_mqtt)
+
+        # Polling while MQTT is disconnected must not mark command topic as subscribed
+        self.assertTrue(await bridge.poll_once())
+        self.assertIsNone(bridge._subscribed_device_id)
+        self.assertNotIn(("mazzer/sn123456/set/#", 1), fake_mqtt.subscriptions)
+
+        # When MQTT connects, bridge subscribes to command wildcard
+        fake_mqtt.connected = True
+        bridge._on_mqtt_connected()
+        self.assertEqual(bridge._subscribed_device_id, "sn123456")
+        self.assertEqual(
+            fake_mqtt.subscriptions.count(("mazzer/sn123456/set/#", 1)), 1
+        )
+
+        # Subsequent reconnect (e.g., broker restart) re-subscribes unconditionally
+        bridge._on_mqtt_connected()
+        self.assertEqual(
+            fake_mqtt.subscriptions.count(("mazzer/sn123456/set/#", 1)), 2
+        )
 
     async def test_startup_while_offline_uses_persisted_identity(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
