@@ -32,7 +32,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete binary wire protocol specificati
    [`.gitignore`](.gitignore) excludes `apk/`, `decompiled/`, `.env`, and `mazzer_state.json` so pulled APKs, decompiled sources, and credentials are never committed.
 
 2. **Automatic GHCR Builds:**
-   Pushing to `master` (or a `v*` tag) triggers [`.github/workflows/docker.yml`](.github/workflows/docker.yml), which runs the `unittest` suite and publishes a multi-arch (`linux/amd64`, `linux/arm64`) image to:
+   Pushing to `master` triggers [`.github/workflows/docker.yml`](.github/workflows/docker.yml), which runs the `unittest` suite and publishes a multi-arch (`linux/amd64`, `linux/arm64`) image to:
    ```text
    ghcr.io/<your-github-user>/<your-repo>:latest
    ```
