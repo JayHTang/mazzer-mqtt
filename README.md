@@ -1,6 +1,6 @@
 # Mazzer Smart Grinder Local MQTT Bridge
 
-Local LAN protocol client and Home Assistant MQTT Auto-Discovery bridge for Mazzer smart grinders (including **Mazzer Mini g**), reverse-engineered from `com.mazzer.com`.
+Local LAN protocol client and Home Assistant MQTT Auto-Discovery bridge for Mazzer smart grinders (including **Mazzer Mini g**).
 
 See [PROTOCOL.md](PROTOCOL.md) for the complete binary wire protocol specification.
 
@@ -29,7 +29,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete binary wire protocol specificati
 ## Docker, GitHub Actions (GHCR) & Portainer Deployment
 
 1. **Push to GitHub:**
-   [`.gitignore`](.gitignore) excludes `apk/`, `decompiled/`, `.env`, and `mazzer_state.json` so pulled APKs, decompiled sources, and credentials are never committed.
+   [`.gitignore`](.gitignore) excludes local secrets and runtime state (`.env`, `mazzer_state.json`, `data/`) so credentials are never committed.
 
 2. **Automatic GHCR Builds:**
    Pushing to `master` triggers [`.github/workflows/docker.yml`](.github/workflows/docker.yml), which runs the `unittest` suite and publishes a multi-arch (`linux/amd64`, `linux/arm64`) image to:
@@ -59,7 +59,7 @@ See [PROTOCOL.md](PROTOCOL.md) for the complete binary wire protocol specificati
 
 ## Firmware Upload Workflow
 
-`UpdateFirmware` (`0x02`) follows the official app's exact `ELEMASTER` / `SYEN` stop-and-wait 256-byte chunk protocol over TCP `7758` and verifies the checksum + ACK on every chunk. Uploading only stages the `.mem` image on the grinder—confirm the firmware update on the grinder's own display afterward.
+`UpdateFirmware` (`0x02`) uses the `ELEMASTER` / `SYEN` stop-and-wait 256-byte chunk protocol over TCP `7758` and verifies the checksum + ACK on every chunk. Uploading only stages the `.mem` image on the grinder—confirm the firmware update on the grinder's own display afterward.
 
 - **From Home Assistant:** Place `.mem` files in `MAZZER_FIRMWARE_DIR` (`/data/firmware` inside the Docker volume), select the file in **Firmware File**, and press **Upload Firmware**. Monitor **Firmware Upload Progress** (`0–100%`) and **Firmware Upload Status** (`uploading` → `completed`).
 - **From CLI:**
