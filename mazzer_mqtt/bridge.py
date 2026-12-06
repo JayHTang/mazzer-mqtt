@@ -207,16 +207,32 @@ class MazzerMqttBridge:
                 self._loop.call_soon_threadsafe(self._on_mqtt_connected)
 
         def _on_message(c: Any, userdata: Any, msg: Any) -> None:
+            topic = msg.topic
             payload = msg.payload.decode("utf-8", errors="replace")
             if self._loop is not None:
                 self._loop.call_soon_threadsafe(
-                    lambda: asyncio.create_task(
-                        self.handle_command_message(msg.topic, payload)
+                    lambda t=topic, p=payload: asyncio.create_task(
+                        self.handle_command_message(t, p)
                     )
                 )
 
+        def _on_disconnect(
+            c: Any, userdata: Any, disconnect_flags: Any, reason_code: Any, properties: Any
+        ) -> None:
+            if getattr(reason_code, "is_failure", False):
+                _LOGGER.warning("Disconnected from MQTT broker: %s", reason_code)
+
+        def _on_connect_fail(c: Any, userdata: Any) -> None:
+            _LOGGER.warning(
+                "Failed to connect to MQTT broker %s:%s; retrying",
+                self.config.mqtt_host,
+                self.config.mqtt_port,
+            )
+
         client.on_connect = _on_connect
         client.on_message = _on_message
+        client.on_disconnect = _on_disconnect
+        client.on_connect_fail = _on_connect_fail
         return client
 
     def _publish(self, topic: str, payload: str, retain: bool = True) -> None:
@@ -227,10 +243,11 @@ class MazzerMqttBridge:
     def _on_mqtt_connected(self) -> None:
         if self._mqtt is None:
             return
+        self._subscribed_device_id = None
         self._publish(bridge_availability_topic(self.config.mqtt_base_topic), "online", retain=True)
         self._mqtt.subscribe(f"{self.config.mqtt_discovery_prefix}/status", qos=1)
         if self.device_id is not None:
-            self._ensure_command_subscription()
+            self._ensure_command_subscription(force=True)
             if self.grinder_online is False:
                 self._publish(
                     grinder_availability_topic(self.config.mqtt_base_topic, self.device_id),
@@ -247,14 +264,18 @@ class MazzerMqttBridge:
                 )
                 self._publish_state(self._last_snapshot)
 
-    def _ensure_command_subscription(self) -> None:
+    def _ensure_command_subscription(self, force: bool = False) -> None:
         if self._mqtt is None or self.device_id is None or self.config.read_only:
             return
-        if self._subscribed_device_id == self.device_id:
+        is_connected = getattr(self._mqtt, "is_connected", None)
+        if callable(is_connected) and not is_connected():
+            return
+        if not force and self._subscribed_device_id == self.device_id:
             return
         cmd_wildcard = f"{self.config.mqtt_base_topic}/{self.device_id}/set/#"
         self._mqtt.subscribe(cmd_wildcard, qos=1)
         self._subscribed_device_id = self.device_id
+        _LOGGER.info("Subscribed to MQTT command topic %s", cmd_wildcard)
 
     def _scan_firmware_files(self) -> list[str]:
         fw_dir = Path(self.config.firmware_dir)
@@ -643,6 +664,14 @@ class MazzerMqttBridge:
     async def run(self) -> None:
         """Run the MQTT loop and periodic grinder polling until stopped."""
         self._loop = asyncio.get_running_loop()
+        _LOGGER.info(
+            "Starting mazzer-mqtt bridge (grinder=%s:%s, mqtt=%s:%s, read_only=%s)",
+            self.config.mazzer_host,
+            self.config.mazzer_port,
+            self.config.mqtt_host,
+            self.config.mqtt_port,
+            self.config.read_only,
+        )
         if self._mqtt is None:
             self._mqtt = self._create_paho_client()
             self._owns_mqtt = True
